@@ -64,7 +64,7 @@ UUID_RE = re.compile(r"^([0-9A-Fa-f-]{36})_")
 @dataclass(frozen=True)
 class Config:
     roots: Tuple[Path, ...]
-    count: int
+    count: Optional[int]
     recent_days: Optional[int]
     pick: str                   # best | renders | derivatives
     randomize: bool
@@ -464,12 +464,12 @@ def select_files(cfg: Config, state: dict) -> List[Path]:
     )
     dbg(cfg, f"collapse_done assets={len(chosen_map)} time={time.time() - t_collapse:.2f}s")
 
-    # Apply minimum size threshold: prefer larger files, but use small ones if nothing bigger exists
+    # Apply minimum size threshold: filter out files below threshold
     if cfg.min_size is not None:
         min_area = cfg.min_size * cfg.min_size
         filtered_map: Dict[str, Path] = {}
         upgraded = 0
-        kept_small = 0
+        filtered_out = 0
 
         # Group all candidates by asset to check for larger alternatives
         all_by_asset: Dict[str, List[Path]] = {}
@@ -495,14 +495,13 @@ def select_files(cfg: Config, state: dict) -> List[Path]:
                     if cfg.debug:
                         dbg(cfg, f"upgrade asset={key} from_area={chosen_area} to_area={image_area(best_larger, dimc)} path={best_larger.name}")
                 else:
-                    # No larger version exists - use the small one anyway
-                    filtered_map[key] = chosen_path
-                    kept_small += 1
+                    # No larger version exists - filter out this asset
+                    filtered_out += 1
                     if cfg.debug:
-                        dbg(cfg, f"keep_small asset={key} area={chosen_area} (no larger available)")
+                        dbg(cfg, f"filter_out asset={key} area={chosen_area} (below threshold, no larger available)")
 
         if cfg.debug:
-            dbg(cfg, f"min_size_filter min={cfg.min_size}x{cfg.min_size} upgraded={upgraded} kept_small={kept_small} final_assets={len(filtered_map)}")
+            dbg(cfg, f"min_size_filter min={cfg.min_size}x{cfg.min_size} upgraded={upgraded} filtered_out={filtered_out} final_assets={len(filtered_map)}")
 
         chosen_map = filtered_map
 
@@ -514,7 +513,10 @@ def select_files(cfg: Config, state: dict) -> List[Path]:
             pass
 
     ranked.sort(key=lambda t: t[0], reverse=True)
-    paths = [p for _, p in ranked[: cfg.count]]
+    if cfg.count is not None:
+        paths = [p for _, p in ranked[: cfg.count]]
+    else:
+        paths = [p for _, p in ranked]
 
     if cfg.randomize:
         random.shuffle(paths)
@@ -612,31 +614,80 @@ def run_mpv(cfg: Config, paths: List[Path]) -> int:
             print(p)
         return 0
 
-    cmd = ["mpv", *cfg.mpv_args, "--", *map(str, paths)]
-    dbg(cfg, f"mpv_cmd={' '.join(cmd[:10])} …")
-    return subprocess.call(cmd)
+    # If too many paths, use a playlist file to avoid "Argument list too long" error
+    # macOS/Unix limit is typically around 262144 bytes for command line
+    # Use playlist file if we have more than ~1000 files or total path length is large
+    MAX_DIRECT_ARGS = 1000
+    use_playlist = len(paths) > MAX_DIRECT_ARGS
+
+    if use_playlist:
+        # Write paths to temporary file
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
+            for p in paths:
+                f.write(str(p) + '\n')
+            playlist_file = f.name
+
+        try:
+            cmd = ["mpv", *cfg.mpv_args, f"--playlist={playlist_file}"]
+            dbg(cfg, f"mpv_cmd using playlist file with {len(paths)} files")
+            return subprocess.call(cmd)
+        finally:
+            # Clean up temp file
+            try:
+                os.unlink(playlist_file)
+            except OSError:
+                pass
+    else:
+        cmd = ["mpv", *cfg.mpv_args, "--", *map(str, paths)]
+        dbg(cfg, f"mpv_cmd={' '.join(cmd[:10])} …")
+        return subprocess.call(cmd)
 
 
 def main(argv: List[str]) -> int:
-    ap = argparse.ArgumentParser(prog="pvp")
-    ap.add_argument("count", nargs="?", type=int, default=300)
-    ap.add_argument("--recent", type=int, help="Only previews modified in last N days.")
-    ap.add_argument("--pick", choices=["best", "renders", "derivatives"], default="best")
-    ap.add_argument("--random", action="store_true")
-    ap.add_argument("--debug", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--find-root", action="store_true")
+    ap = argparse.ArgumentParser(
+        prog="pvp",
+        description="Photos Preview Viewer - View macOS Photos.app preview images with mpv",
+        epilog="""
+Examples:
+  pvp                          View all previews (no limit)
+  pvp --count 50               View up to 50 previews
+  pvp --recent 7               View previews from last 7 days
+  pvp --min-size 768           Prefer files at least 768x768 pixels
+  pvp --pick renders           Prefer renders over derivatives
+  pvp --debug --dry-run 10     Show what would be selected without launching mpv
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--count", type=int, default=None,
+                    help="Maximum number of previews to show (default: no limit)")
+    ap.add_argument("--recent", type=int, metavar="N",
+                    help="Only show previews from the last N days (uses file birthtime on macOS)")
+    ap.add_argument("--pick", choices=["best", "renders", "derivatives"], default="best",
+                    help="Which preview source to prefer: best resolution (default), renders, or derivatives")
+    ap.add_argument("--random", action="store_true",
+                    help="Randomize the order of previews")
+    ap.add_argument("--debug", action="store_true",
+                    help="Show detailed debug output including scan statistics and collapse details")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Print file paths without launching mpv")
+    ap.add_argument("--find-root", action="store_true",
+                    help="Print Photos library path and exit")
     ap.add_argument("--print-roots", action="store_true",
-                    help="Print preview root directories and exit.")
-    ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--version", action="store_true")
-    ap.add_argument("--shortlist", type=int, default=5,
-                    help="Per-asset shortlist size before measuring dimensions (default: 5).")
+                    help="Print preview root directories (derivatives/renders) and exit")
+    ap.add_argument("--self-test", action="store_true",
+                    help="Run embedded unit tests")
+    ap.add_argument("--version", action="store_true",
+                    help="Show version number and exit")
+    ap.add_argument("--shortlist", type=int, default=5, metavar="N",
+                    help="Per-asset shortlist size before measuring dimensions (default: 5). "
+                         "Reduces dimension lookups for performance. Use --strict to disable.")
     ap.add_argument("--strict", action="store_true",
-                    help="Disable shortlisting; consider all candidates per asset (slow).")
+                    help="Disable shortlisting; consider all candidates per asset (slower but more thorough)")
     ap.add_argument("--min-size", type=int, metavar="N",
-                    help="Prefer files at least NxN pixels (e.g., 768). Uses larger if available, otherwise keeps small ones.")
-    ap.add_argument("--mpv-args", default="--image-display-duration=2 --loop=inf --fs")
+                    help="Filter: only include files at least NxN pixels (e.g., 768). "
+                         "Searches all candidates for larger versions if needed. Assets below threshold are excluded.")
+    ap.add_argument("--mpv-args", default="--image-display-duration=2 --loop=inf --fs",
+                    help="mpv arguments (default: --image-display-duration=2 --loop=inf --fs)")
 
     args = ap.parse_args(argv)
 
